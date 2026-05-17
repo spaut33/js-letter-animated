@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Interactive letter A</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font-family: ui-sans-serif, system-ui, sans-serif; color: #fff; }
+  #app { position: fixed; inset: 0; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.161.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.161.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { SVGLoader } from 'three/addons/loaders/SVGLoader.js';
+
+// ---------- scene ----------
+const app = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 1);
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.1, 1000);
+camera.position.set(0, 0, 10);
+scene.fog = new THREE.Fog(0x000000, 10, 18);
+
+// ---------- load SVG and convert to polygon shapes ----------
+const depth = 0.55;
+const halfD = depth / 2;
+const spacing = 0.055;
+const TARGET_HEIGHT = 4.4;           // letter height in world units
+const CURVE_DIVISIONS = 14;          // subdivisions per curve segment when sampling
+
+const loader = new SVGLoader();
+const svgData = await new Promise((resolve, reject) => {
+  loader.load('./logo.svg', resolve, undefined, reject);
+});
+console.log('[svg] paths parsed:', svgData.paths.length);
+
+// Extract every shape we can find
+const allShapes = [];
+for (const path of svgData.paths) {
+  const fillStr = path.userData?.style?.fill;
+  const shapes = SVGLoader.createShapes(path);
+  for (const s of shapes) {
+    const outer = s.getPoints(CURVE_DIVISIONS).map(p => ({ x: p.x, y: p.y }));
+    const holes = (s.holes || []).map(h =>
+      h.getPoints(CURVE_DIVISIONS).map(p => ({ x: p.x, y: p.y }))
+    );
+    if (outer.length >= 3) allShapes.push({ outer, holes, fill: fillStr });
+  }
+}
+console.log('[svg] raw shapes:', allShapes.length, allShapes.map(s => s.fill));
+
+// Drop the background plate by area: it's much larger than any logo path.
+// Heuristic: if the biggest shape's polygon area is >= 3× the next biggest, it's the plate.
+function polyArea(poly) {
+  let a = 0;
+  for (let i = 0, n = poly.length; i < n; i++) {
+    const p1 = poly[i], p2 = poly[(i + 1) % n];
+    a += (p1.x * p2.y - p2.x * p1.y);
+  }
+  return Math.abs(a) * 0.5;
+}
+allShapes.sort((a, b) => polyArea(b.outer) - polyArea(a.outer));
+const a0 = polyArea(allShapes[0].outer);
+const a1 = allShapes[1] ? polyArea(allShapes[1].outer) : 0;
+console.log('[svg] top areas:', a0, a1);
+const rawShapes = (allShapes.length > 1 && a0 > a1 * 3) ? allShapes.slice(1) : allShapes;
+console.log('[svg] kept shapes:', rawShapes.length);
+if (rawShapes.length === 0) throw new Error('No shapes extracted from SVG');
+
+// Compute combined bbox (over outer contours only)
+let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+for (const sh of rawShapes) {
+  for (const p of sh.outer) {
+    if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+  }
+}
+const svgH = maxY - minY;
+const scale = TARGET_HEIGHT / svgH;
+const cx0 = (minX + maxX) / 2;
+const cy0 = (minY + maxY) / 2;
+console.log('[svg] bbox', { minX, maxX, minY, maxY, svgH, scale });
+
+// SVG Y is downward → flip; center to origin; uniform scale
+const transformPt = p => ({ x: (p.x - cx0) * scale, y: -(p.y - cy0) * scale });
+const shapes = rawShapes.map(sh => ({
+  outer: sh.outer.map(transformPt),
+  holes: sh.holes.map(h => h.map(transformPt)),
+}));
+
+// transformed bbox for grid bounds
+let bbXMin = Infinity, bbXMax = -Infinity, bbYMin = Infinity, bbYMax = -Infinity;
+for (const sh of shapes) {
+  for (const p of sh.outer) {
+    if (p.x < bbXMin) bbXMin = p.x; if (p.x > bbXMax) bbXMax = p.x;
+    if (p.y < bbYMin) bbYMin = p.y; if (p.y > bbYMax) bbYMax = p.y;
+  }
+}
+
+// ---------- grid sampling ----------
+function pointInPoly(x, y, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y;
+    const xj = poly[j].x, yj = poly[j].y;
+    const intersect = ((yi > y) !== (yj > y)) &&
+      (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+const positions = [];
+
+// front + back faces — single grid pass, each cell belongs to at most one shape
+for (let y = bbYMin - spacing; y <= bbYMax + spacing; y += spacing) {
+  for (let x = bbXMin - spacing; x <= bbXMax + spacing; x += spacing) {
+    for (const sh of shapes) {
+      if (!pointInPoly(x, y, sh.outer)) continue;
+      let inHole = false;
+      for (const h of sh.holes) if (pointInPoly(x, y, h)) { inHole = true; break; }
+      if (inHole) continue;
+      positions.push(x, y,  halfD);
+      positions.push(x, y, -halfD);
+      break;
+    }
+  }
+}
+
+// side walls — regular grid along every polygon edge × depth, for every shape & hole loop
+function walkEdge(p0, p1) {
+  const dx = p1.x - p0.x, dy = p1.y - p0.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return;
+  const stepsXY = Math.max(1, Math.round(len / spacing));
+  const stepsZ  = Math.max(1, Math.round(depth / spacing));
+  for (let i = 0; i <= stepsXY; i++) {
+    const t = i / stepsXY;
+    const px = p0.x + dx * t;
+    const py = p0.y + dy * t;
+    for (let j = 1; j < stepsZ; j++) {
+      const tz = j / stepsZ;
+      positions.push(px, py, -halfD + depth * tz);
+    }
+  }
+}
+for (const sh of shapes) {
+  for (const loop of [sh.outer, ...sh.holes]) {
+    for (let i = 0; i < loop.length; i++) {
+      walkEdge(loop[i], loop[(i + 1) % loop.length]);
+    }
+  }
+}
+
+const POINT_COUNT = positions.length / 3;
+const basePositions = new Float32Array(positions);
+
+// ---------- instanced little cubes ----------
+const cubeSize = 0.015;
+const cubeGeo = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
+const cubeMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+const mesh = new THREE.InstancedMesh(cubeGeo, cubeMat, POINT_COUNT);
+mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+scene.add(mesh);
+
+// per-instance vertical gradient on top of the white base
+const GRADIENT_TOP    = new THREE.Color(0xffffff);  // pure white at top
+const GRADIENT_BOTTOM = new THREE.Color(0x3a3a44);  // cool dark grey at bottom
+const _gradCol = new THREE.Color();
+for (let i = 0; i < POINT_COUNT; i++) {
+  const y = positions[i*3 + 1];
+  let t = (y - bbYMin) / (bbYMax - bbYMin);
+  t = Math.max(0, Math.min(1, t));
+  _gradCol.copy(GRADIENT_BOTTOM).lerp(GRADIENT_TOP, t);
+  mesh.setColorAt(i, _gradCol);
+}
+mesh.instanceColor.needsUpdate = true;
+
+
+const curPos = new Float32Array(basePositions);
+const velPos = new Float32Array(POINT_COUNT * 3);
+
+// per-particle swirl phase: angular offset relative to radial direction, plus z noise
+const phaseAng = new Float32Array(POINT_COUNT);
+const phaseZ   = new Float32Array(POINT_COUNT);
+for (let i = 0; i < POINT_COUNT; i++) {
+  phaseAng[i] = (Math.random() - 0.5) * 2.4; // ±~69° individual scatter for cloud-vortex
+  phaseZ[i]   = (Math.random() - 0.5) * 2;
+}
+
+const dummy = new THREE.Object3D();
+for (let i = 0; i < POINT_COUNT; i++) {
+  dummy.position.set(basePositions[i*3], basePositions[i*3+1], basePositions[i*3+2]);
+  dummy.rotation.set(0, 0, 0);
+  dummy.updateMatrix();
+  mesh.setMatrixAt(i, dummy.matrix);
+}
+mesh.instanceMatrix.needsUpdate = true;
+
+// ---------- pointer raycasting onto a plane at z = halfD (front face) ----------
+const pointer = new THREE.Vector2(-1e3, -1e3);
+const pointerWorld = new THREE.Vector3(1e6, 1e6, 0);
+const pointerActive = { v: false };
+const raycaster = new THREE.Raycaster();
+const interactionPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -halfD);
+
+// rotation tracking — letter eases toward cursor position
+const TILT_Y = 0.14;   // max yaw (rad) at edge of screen
+const TILT_X = 0.06;   // max pitch (rad)
+const TILT_EASE = 0.07;
+let targetRotY = 0, targetRotX = 0;
+let curRotY = 0, curRotX = 0;
+
+// motion-gated repulsion: only an actively moving cursor pushes particles
+let mouseActivity = 0;          // 0..1, fades when cursor is still
+const ACTIVITY_GAIN = 12;       // how fast movement charges the effect
+const ACTIVITY_DECAY = 4.5;     // 1/s — how fast it fades when still
+let prevPX = 0, prevPY = 0, hasPrev = false;
+
+function onMove(e) {
+  pointer.x = (e.clientX / innerWidth) * 2 - 1;
+  pointer.y = -(e.clientY / innerHeight) * 2 + 1;
+  pointerActive.v = true;
+  raycaster.setFromCamera(pointer, camera);
+  raycaster.ray.intersectPlane(interactionPlane, pointerWorld);
+  targetRotY =  pointer.x * TILT_Y;
+  targetRotX = -pointer.y * TILT_X;
+  if (hasPrev) {
+    const dpx = pointer.x - prevPX;
+    const dpy = pointer.y - prevPY;
+    const speed = Math.hypot(dpx, dpy);
+    mouseActivity = Math.min(1, mouseActivity + speed * ACTIVITY_GAIN);
+  }
+  prevPX = pointer.x; prevPY = pointer.y; hasPrev = true;
+}
+function onLeave() {
+  pointerActive.v = false;
+  pointerWorld.set(1e6, 1e6, 0);
+  targetRotY = 0; targetRotX = 0;
+  hasPrev = false;
+}
+addEventListener('pointermove', onMove);
+addEventListener('pointerleave', onLeave);
+addEventListener('blur', onLeave);
+
+// ---------- physics ----------
+const REPEL_RADIUS = 0.65;
+const REPEL_STRENGTH = 1.6;   // softer push
+const SWIRL_BIAS = 1.15;      // stronger tangential rotation → vortex feel
+const SPRING = 24;            // snap back quickly
+const DAMPING = 0.74;         // heavier friction → no overshoot
+const MAX_SPEED = 10;
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+
+  // fade out mouse activity over time when the cursor is still
+  mouseActivity = Math.max(0, mouseActivity - ACTIVITY_DECAY * dt);
+
+  const px = pointerWorld.x, py = pointerWorld.y;
+  const r2 = REPEL_RADIUS * REPEL_RADIUS;
+
+  for (let i = 0; i < POINT_COUNT; i++) {
+    const ix = i*3, iy = ix+1, iz = ix+2;
+    const bx = basePositions[ix], by = basePositions[iy], bz = basePositions[iz];
+    let cx = curPos[ix],  cy = curPos[iy],  cz = curPos[iz];
+    let vx = velPos[ix],  vy = velPos[iy],  vz = velPos[iz];
+
+    vx += (bx - cx) * SPRING * dt;
+    vy += (by - cy) * SPRING * dt;
+    vz += (bz - cz) * SPRING * dt;
+
+    if (pointerActive.v && mouseActivity > 0.001) {
+      const dx = cx - px;
+      const dy = cy - py;
+      const d2 = dx*dx + dy*dy;
+      if (d2 < r2 && d2 > 0.0001) {
+        const d = Math.sqrt(d2);
+        const falloff = 1 - d / REPEL_RADIUS;
+        const f = falloff * falloff * REPEL_STRENGTH * mouseActivity;
+        const nx = dx / d, ny = dy / d;
+        // rotate the push by a coherent swirl + per-particle scatter
+        const ang = SWIRL_BIAS + phaseAng[i];
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        const rx = nx * ca - ny * sa;
+        const ry = nx * sa + ny * ca;
+        vx += rx * f * dt * 60;
+        vy += ry * f * dt * 60;
+        vz += phaseZ[i] * falloff * 2.5 * dt * 60;
+      }
+    }
+
+    vx *= DAMPING; vy *= DAMPING; vz *= DAMPING;
+
+    const sp = Math.sqrt(vx*vx + vy*vy + vz*vz);
+    if (sp > MAX_SPEED) {
+      const k = MAX_SPEED / sp;
+      vx *= k; vy *= k; vz *= k;
+    }
+
+    cx += vx * dt;
+    cy += vy * dt;
+    cz += vz * dt;
+
+    curPos[ix] = cx; curPos[iy] = cy; curPos[iz] = cz;
+    velPos[ix] = vx; velPos[iy] = vy; velPos[iz] = vz;
+
+    dummy.position.set(cx, cy, cz);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+
+  curRotY += (targetRotY - curRotY) * TILT_EASE;
+  curRotX += (targetRotX - curRotX) * TILT_EASE;
+  mesh.rotation.y = curRotY;
+  mesh.rotation.x = curRotX;
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+console.log('[letterA] points =', POINT_COUNT);
+
+addEventListener('error', e => console.error('[uncaught]', e.message));
+addEventListener('unhandledrejection', e => console.error('[unhandled]', e.reason));
+</script>
+</body>
+</html>
